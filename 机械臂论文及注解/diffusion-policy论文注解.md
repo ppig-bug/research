@@ -76,3 +76,112 @@ diffusion policy消融实验
 - 两条折线：push-T（就是一个二维推T型方块到目标位姿的视觉操作）还有square
 - 结论：ACtion horizon不是越大越好或者越小越好，在折中点的时候效果最好；精细装配任务对时序误差更加敏感
 - **启发**：自己做实验的时候 action horizon要选中间值，不要太极端；精细的任务类似square这一类更怕实验误差，在做机器人灵巧手的实验时，属于精细的实验，一定要考虑时序问题，不同动作阶段也要考虑合适的horizon
+
+2. 关注核心公式DDPM（Denoising Diffusion Probabilistic Models）**优点**：不需要预测未来状态再推出动作，而是直接建模即给定当前观测，直接生成未来动作序列
+
+### 公式中的符号含义
+- O_t：当前观测
+- A_t^0：干净的动作序列
+- A_t^k：第k步带噪动作序列
+- A_t^{k-1}：去噪一步后的动作序列
+- k:扩散步
+- ε^k：第k步的网络噪声
+- ε_θ：去噪网络，预测噪声的
+- α、γ 由噪声schedule决定的系数
+- N(0, σ²I)：高斯噪声,充当随机噪声，保留随机性
+- A_t=[a_t,a_{t+1},...] 一整段动作序列
+
+### 完整流程
+```
+1.第一步：反向去噪（当前带噪动作-预测的噪声=更干净一点的动作）
+A_t^{k-1}=α (A_t^k - γ ε_θ(O_t, A_t^k,k))+ N(0, σ^2 I)
+2.第二步：训练损失 DDPM training
+L =MSE(ε^k,ε_θ(O_t, A_t^0 + ε^k,k))（让网络预测出来的噪声尽量接近真实噪声）
+论文中实际训练用的是MSE，论文中用KL散度来推导噪声预测MSE的合理性，这个KL散度可以想到在PPO的学习中TRPO就是把KL散度当成约束
+
+```
+
+#### 实际代码参数与论文参数不同的标注说明
+
+| 论文写法 | 代码写法 | 关系 / 说明 |
+|---|---|---|
+| `A_t^0` | `A0`，`[B, T_p, D_a]` | 	prediction horizon，action dimension |
+| `A_t^k` | `A_k` | |
+| `ε^k` | `eps` | `randn_like(A0)` |
+| `ε_θ(O_t, A_t^k, k)` | `model(A_k, k, cond)` |  |
+| `O_t` | `cond` |  |
+| `α` | `alpha(k)` | `1 / sqrt(alpha_k)` |
+| `γ` | `gamma(k)` | `beta_k / sqrt(1 - abar_k)` |
+| `σ` | `sigma(k)` | `sqrt((1-abar_{k-1})/(1-abar_k) * beta_k)` |
+| `N(0, σ²I)` |  `sigma(k) * randn_like(A)` |  |
+| `A_t^0 + ε^k`  | `sqrt(abar_k)*A0 + sqrt(1-abar_k)*eps` | 不能写 `A0 + eps` |
+| `MSE(·, ·)`  | `F.mse_loss` |  |
+
+    
+
+### DDPM公式代码--见文件 最小DDPM复现.py（目的：对底层原理的复现验证）
+
+### CNN与Transformer去噪器对比（对照官方代码仓库）
+> 代码仓库链接：https://github.com/real-stanford/diffusion_policy
+
+#### 对比策略封装
+
+##### 相同部分
+1. 归一化观测normalize（obs），得到(B, To, Do)
+2. 取维度
+3. 构造条件容器：cond_data 全零、cond_mask全 False
+4. 采样：randn起点-每个t写回条件-模型预测噪声-scheduler.step
+5. 反归一化
+6. 返回action，action_pre
+7. 训练：归一化batch，组trajectory,mask_generator,randn+randint,add_noise-返回干净值-预测噪声-MSE×~condition_mask、
+8. set_normalizer 加载统计量
+
+#### 不同部分
+1. 条件构造：
+- CNN ：local(逐帧（B,T,Do)  global(展平（B,To*Do) /inpainting
+- Transformer:cond（序列 (B,To,Do)/inpainting
+2. 模型调用
+- CNN：model(x,t,local_cond,global_cond)
+- transformer:model(x,t,cond)
+3. 条件进入网络的方式：
+- CNN：FiLM:卷积块内部做缩放平移
+- transformer：条件作为token，编码解码交叉注意力
+4. 优化器
+- CNN：用workspace默认的
+- Transformer: configure_optimizers
+5. 切窗
+- CNN ：start=To
+- Transformer:To-1
+
+#### 对比去噪器网络
+
+1. Transformer：大致结构
+
+```
+动作 (B, 16, 2)
+input_emb: Linear(2 → 256)         每个时刻变成一个 token
++ pos_emb (learnable, 1×16×256)
+条件=[时间步嵌入(B,1,256)]+[观测嵌入(B,To,256)]
+encoder
+decoder×8 层：self attention+cross attention
+ln_f(Layernorm标准化)he-ad: Linear(256 → 2)
+输出 (B, 16, 2)
+
+```
+2. CNN ：大致结构
+
+```
+输入 (B, 2, 16) 
+  第 0 层 Conv1d(input_dim → 512)
+  Downsample×3  T: 16 → 8 → 4 → 2   C: 512 → 1024 → 2048
+  mid_modules×2
+  Upsample×3  T: 2 → 4 → 8 → 16   C: 2048 → 1024 → 512
+  每层 skip connection（torch.cat）
+输出 (B, 2, 16)
+
+```
+3. 结合论文对比优略：
+- 时序卷积偏好低频
+- 在复杂，高频动作上面transformer最优，但是更敏感
+- 论文建议：开始可以先用CNN
+- 思考： 在做机械臂放球，抓球这一类轨迹中，起点优先选择CNN；在对于避障这类紧急动作是，先测试CNN效果是否达标，再打通transformer
