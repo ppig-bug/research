@@ -24,7 +24,6 @@ conda activate dp_pusht
 python -c "import sys; print(sys.executable)"
 ```
 
-使用独立环境，避免影响比赛用的 `zlab_tracking`。
 
 ## 2. 安装 GPU 版 PyTorch
 
